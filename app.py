@@ -16,6 +16,7 @@ import re
 import requests
 from databricks.sdk import WorkspaceClient
 from flask import Flask, jsonify, render_template, request
+from sentence_transformers import SentenceTransformer
 
 import lakebase
 import weather_client
@@ -46,6 +47,27 @@ DEFAULT_NEWS_TICKERS = [
 # ".X" or ".XX" share-class suffix (e.g. "BRK.B"). This rejects obviously
 # malformed input before we even call the Massive API.
 _TICKER_RE = re.compile(r"^[A-Z]{1,10}(\.[A-Z]{1,2})?$")
+
+SEARCH_TOP_K_MIN = 1
+SEARCH_TOP_K_MAX = 20
+SEARCH_TOP_K_DEFAULT = 5
+
+EMBEDDING_MODEL_NAME = os.environ.get(
+    "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+)
+
+# The app filesystem is read-only outside /tmp, so the HuggingFace cache has to
+# be redirected before the model loads or the download fails.
+os.environ.setdefault("HF_HOME", "/tmp/.cache/huggingface")
+os.environ.setdefault("HF_HUB_CACHE", "/tmp/.cache/huggingface")
+
+# Loaded once at import. Loading inside the request handler would re-read the
+# model from disk on every search.
+logger.info("loading embedding model %s", EMBEDDING_MODEL_NAME)
+_embedding_model = SentenceTransformer(
+    EMBEDDING_MODEL_NAME, cache_folder="/tmp/.cache/huggingface"
+)
+logger.info("embedding model ready")
 
 
 def ensure_table():
@@ -287,6 +309,60 @@ def sync_weather_from_nws():
         synced += written
 
     return jsonify({"synced": synced, "locations": per_location})
+
+
+@app.route("/weather/search", methods=["POST"])
+def search_weather():
+    """
+    Cosine similarity search over weather_embeddings, joined back to the
+    documents the chunks came from.
+
+    Body: {"query": "flash flood risk overnight", "top_k": 5,
+           "source_type": "alert"}
+    top_k is clamped to 1..20. source_type is optional and filters to 'alert'
+    or 'forecast'.
+    """
+    body = request.json if request.is_json else {}
+
+    query = body.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return jsonify(
+            {"error": "query is required and must be a non-empty string"}
+        ), 400
+    query = query.strip()
+
+    top_k = body.get("top_k", SEARCH_TOP_K_DEFAULT)
+    try:
+        top_k = int(top_k)
+    except (TypeError, ValueError):
+        return jsonify({"error": f"top_k must be an integer, got {top_k!r}"}), 400
+    top_k = max(SEARCH_TOP_K_MIN, min(SEARCH_TOP_K_MAX, top_k))
+
+    source_type = body.get("source_type")
+    if source_type is not None and source_type not in ("alert", "forecast"):
+        return jsonify(
+            {"error": f"source_type must be 'alert' or 'forecast', got {source_type!r}"}
+        ), 400
+
+    vector = _embedding_model.encode(query).tolist()
+
+    sql = f"""
+        SELECT d.location, d.source_type, d.headline, d.issued_at,
+               e.chunk_index, e.chunk_text,
+               1 - (e.embedding <=> %s::vector) AS similarity
+        FROM {WEATHER_EMBEDDINGS_TABLE_NAME} e
+        JOIN {WEATHER_TABLE_NAME} d ON d.id = e.document_id
+    """
+    params: list = [vector]
+    if source_type is not None:
+        sql += " WHERE d.source_type = %s"
+        params.append(source_type)
+    sql += " ORDER BY e.embedding <=> %s::vector LIMIT %s"
+    params.extend([vector, top_k])
+
+    results = lakebase.run_query(sql, tuple(params))
+
+    return jsonify({"query": query, "top_k": top_k, "results": results})
 
 
 @app.route("/watchlist", methods=["GET"])
