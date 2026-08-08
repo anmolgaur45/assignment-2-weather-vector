@@ -260,6 +260,12 @@ def sync_news_from_massive():
     return jsonify({"synced": total, "tickers": tickers})
 
 
+@app.route("/weather/locations")
+def list_weather_locations():
+    """The locations weather_client can fetch, so the UI need not repeat them."""
+    return jsonify(sorted(weather_client.LOCATIONS))
+
+
 @app.route("/weather/sync", methods=["POST"])
 def sync_weather_from_nws():
     """

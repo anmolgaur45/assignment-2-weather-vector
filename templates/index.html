@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Massive Stock Watchlist</title>
+  <title>Weather Vector Retrieval</title>
   <style>
     :root {
       --bg: #f4f6fb;
@@ -21,7 +21,7 @@
 
     body {
       font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-      max-width: 640px;
+      max-width: 860px;
       margin: 48px auto;
       padding: 0 20px;
       color: var(--text);
@@ -139,13 +139,120 @@
     }
     .delete-btn:hover { background: var(--danger); color: #fff; }
     .delete-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    h2 {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin: 0 0 16px;
+    }
+
+    select {
+      width: 100%;
+      padding: 10px 12px;
+      margin-top: 6px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+      background: #fff;
+      font-family: inherit;
+    }
+
+    .row { display: flex; gap: 14px; }
+    .row > * { flex: 1; }
+
+    pre.out {
+      margin-top: 16px;
+      background: #1f2430;
+      color: #e6e9f0;
+      padding: 14px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    pre.out:empty { display: none; }
+
+    .sim {
+      display: inline-block;
+      min-width: 58px;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+    .src {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 10px;
+      font-size: 11.5px;
+      border: 1px solid var(--border);
+      background: #f3f4f8;
+    }
+    .src-alert { background: #fdece9; border-color: #e8b4aa; }
+    .src-forecast { background: #e9f0fb; border-color: #b3c6e6; }
+    .chunk { color: var(--muted); font-size: 13px; margin-top: 4px; line-height: 1.5; }
+
+    .legacy { opacity: 0.75; }
+    .legacy .hint { color: var(--danger); }
   </style>
 </head>
 <body>
-  <h1>Stock Watchlist</h1>
-  <p class="hint">Enter a single ticker symbol. This sends exactly ONE call to the Massive API to fetch the latest price, then adds it to your watchlist.</p>
+  <h1>Weather Vector Retrieval</h1>
+  <p class="hint">National Weather Service forecasts and active alerts, normalized into Lakebase and searched with pgvector cosine similarity over 384-dimension embeddings.</p>
 
   <div class="card">
+    <h2>Sync from NWS</h2>
+    <form id="sync-form">
+      <div class="row">
+        <div>
+          <label for="sync-location">Location</label>
+          <select id="sync-location"><option value="">all eight locations</option></select>
+        </div>
+        <div>
+          <label for="sync-limit">Limit per location</label>
+          <input type="text" id="sync-limit" placeholder="(no limit)">
+        </div>
+      </div>
+      <button type="submit">Sync weather documents</button>
+    </form>
+    <pre class="out" id="sync-out"></pre>
+  </div>
+
+  <div class="card">
+    <h2>Semantic search</h2>
+    <form id="search-form">
+      <label for="search-query">Query</label>
+      <input type="text" id="search-query" placeholder="flash flooding and heavy rain overnight" required>
+      <div class="row">
+        <div>
+          <label for="search-topk">top_k</label>
+          <input type="text" id="search-topk" placeholder="5">
+        </div>
+        <div>
+          <label for="search-source">Source type</label>
+          <select id="search-source">
+            <option value="">alerts and forecasts</option>
+            <option value="alert">alerts only</option>
+            <option value="forecast">forecasts only</option>
+          </select>
+        </div>
+      </div>
+      <button type="submit">Search</button>
+    </form>
+    <pre class="out" id="search-error"></pre>
+    <table id="search-table" style="display:none">
+      <thead>
+        <tr><th>Similarity</th><th>Source</th><th>Location</th><th>Headline</th></tr>
+      </thead>
+      <tbody id="search-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card legacy">
+    <h2>Stock watchlist, inherited from day-2</h2>
+    <p class="hint">Kept as the pattern this app mirrors. It calls the Massive API, whose secret scope does not exist in this workspace, so it returns "Scope massive does not exist!" by design.</p>
     <form id="stock-form">
       <label for="symbol">Ticker symbol</label>
       <input type="text" id="symbol" name="symbol" placeholder="AAPL" required>
@@ -171,6 +278,95 @@
   </div>
 
   <script>
+    const syncOut = document.getElementById("sync-out");
+    const searchError = document.getElementById("search-error");
+    const searchTable = document.getElementById("search-table");
+    const searchBody = document.getElementById("search-body");
+    const locationSelect = document.getElementById("sync-location");
+
+    function esc(s) {
+      const d = document.createElement("div");
+      d.textContent = s === null || s === undefined ? "" : String(s);
+      return d.innerHTML;
+    }
+
+    async function loadLocations() {
+      const resp = await fetch("/weather/locations");
+      if (!resp.ok) return;
+      (await resp.json()).forEach((loc) => {
+        const opt = document.createElement("option");
+        opt.value = loc;
+        opt.textContent = loc;
+        locationSelect.appendChild(opt);
+      });
+    }
+
+    document.getElementById("sync-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = {};
+      const loc = locationSelect.value;
+      const limit = document.getElementById("sync-limit").value.trim();
+      if (loc) body.locations = [loc];
+      if (limit) body.limit = limit;
+
+      syncOut.textContent = "Fetching from api.weather.gov, this takes a few seconds...";
+      try {
+        const resp = await fetch("/weather/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        syncOut.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        syncOut.textContent = "Request failed: " + err;
+      }
+    });
+
+    document.getElementById("search-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = { query: document.getElementById("search-query").value };
+      const topk = document.getElementById("search-topk").value.trim();
+      const source = document.getElementById("search-source").value;
+      if (topk) body.top_k = topk;
+      if (source) body.source_type = source;
+
+      searchError.textContent = "Embedding query and searching...";
+      searchTable.style.display = "none";
+
+      try {
+        const resp = await fetch("/weather/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+
+        if (!resp.ok) {
+          searchError.textContent = "Error " + resp.status + ": " + (data.error || resp.statusText);
+          return;
+        }
+        if (!data.results.length) {
+          searchError.textContent = "No results. Sync and embed first.";
+          return;
+        }
+
+        searchError.textContent = "";
+        searchBody.innerHTML = data.results.map((r) => `
+          <tr>
+            <td><span class="sim">${r.similarity.toFixed(4)}</span></td>
+            <td><span class="src src-${r.source_type}">${r.source_type}</span></td>
+            <td>${esc(r.location)}</td>
+            <td>${esc(r.headline)}<div class="chunk">${esc(r.chunk_text.slice(0, 220))}</div></td>
+          </tr>`).join("");
+        searchTable.style.display = "";
+      } catch (err) {
+        searchError.textContent = "Request failed: " + err;
+      }
+    });
+
+    loadLocations();
+
     const form = document.getElementById("stock-form");
     const resultEl = document.getElementById("result");
     const watchlistBody = document.getElementById("watchlist-body");
