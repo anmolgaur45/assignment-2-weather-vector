@@ -18,6 +18,7 @@ from databricks.sdk import WorkspaceClient
 from flask import Flask, jsonify, render_template, request
 
 import lakebase
+import weather_client
 from massive_client import MassiveClient
 
 logging.basicConfig(level=logging.INFO)
@@ -29,6 +30,10 @@ _w = WorkspaceClient()
 TABLE_NAME = os.environ.get("MASSIVE_TABLE_NAME", "massive_records")
 WATCHLIST_TABLE_NAME = os.environ.get("WATCHLIST_TABLE_NAME", "watchlist")
 NEWS_TABLE_NAME = os.environ.get("NEWS_TABLE_NAME", "ticker_news_documents")
+WEATHER_TABLE_NAME = os.environ.get("WEATHER_TABLE_NAME", "weather_documents")
+WEATHER_EMBEDDINGS_TABLE_NAME = os.environ.get(
+    "WEATHER_EMBEDDINGS_TABLE_NAME", "weather_embeddings"
+)
 
 # Tickers to fetch news for by default (comma-separated), e.g. "AAPL,MSFT,GOOGL"
 DEFAULT_NEWS_TICKERS = [
@@ -100,6 +105,35 @@ def ensure_news_table():
     lakebase.run_write(
         f"CREATE INDEX IF NOT EXISTS idx_{NEWS_TABLE_NAME}_ticker "
         f"ON {NEWS_TABLE_NAME} (ticker)"
+    )
+
+
+def ensure_weather_table():
+    """
+    Create the raw weather documents table in Lakebase if it doesn't exist yet.
+
+    This is the RAW document store that notebooks/ingest_weather_embeddings.py
+    reads from to compute vector embeddings into weather_embeddings. Mirrors
+    sql/01_weather_documents.sql, which is the copy meant to be read.
+    """
+    lakebase.run_write(
+        f"""
+        CREATE TABLE IF NOT EXISTS {WEATHER_TABLE_NAME} (
+            id             TEXT PRIMARY KEY,
+            location       TEXT NOT NULL,
+            source_type    TEXT NOT NULL CHECK (source_type IN ('alert', 'forecast')),
+            headline       TEXT,
+            narrative_text TEXT NOT NULL,
+            issued_at      TIMESTAMPTZ,
+            effective_at   TIMESTAMPTZ,
+            payload        JSONB NOT NULL,
+            synced_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+        )
+        """
+    )
+    lakebase.run_write(
+        f"CREATE INDEX IF NOT EXISTS idx_{WEATHER_TABLE_NAME}_location_source "
+        f"ON {WEATHER_TABLE_NAME} (location, source_type)"
     )
 
 
@@ -202,6 +236,57 @@ def sync_news_from_massive():
         total += _upsert_news_batch(ticker, articles)
 
     return jsonify({"synced": total, "tickers": tickers})
+
+
+@app.route("/weather/sync", methods=["POST"])
+def sync_weather_from_nws():
+    """
+    Pull forecast periods and active alerts from the National Weather Service
+    for a set of locations and upsert them into weather_documents.
+
+    Body (optional JSON): {"locations": ["Chicago, IL"], "limit": 50}
+    Defaults to every location in weather_client.LOCATIONS. limit caps the
+    documents kept per location.
+    """
+    ensure_weather_table()
+
+    body = request.json if request.is_json else {}
+    locations = body.get("locations") or list(weather_client.LOCATIONS)
+
+    if not isinstance(locations, list):
+        return jsonify({"error": "locations must be a list of location names"}), 400
+
+    unknown = [loc for loc in locations if loc not in weather_client.LOCATIONS]
+    if unknown:
+        return jsonify(
+            {
+                "error": f"Unknown locations: {', '.join(map(str, unknown))}",
+                "known_locations": sorted(weather_client.LOCATIONS),
+            }
+        ), 400
+
+    limit = body.get("limit")
+    if limit is not None:
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            return jsonify({"error": f"limit must be an integer, got {limit!r}"}), 400
+        if limit < 1:
+            return jsonify({"error": "limit must be at least 1"}), 400
+
+    client = weather_client.NwsClient()
+
+    synced = 0
+    per_location = {}
+    for location in locations:
+        documents = weather_client.fetch_documents(location, client)
+        if limit is not None:
+            documents = documents[:limit]
+        written = _upsert_weather_batch(documents)
+        per_location[location] = written
+        synced += written
+
+    return jsonify({"synced": synced, "locations": per_location})
 
 
 @app.route("/watchlist", methods=["GET"])
@@ -340,6 +425,61 @@ def _upsert_batch(items: list[dict]) -> int:
                 count += 1
             conn.commit()
     return count
+
+
+def _upsert_weather_batch(documents: list[dict]) -> int:
+    """Upsert normalized weather documents in one statement via execute_values.
+
+    Deduplicates on id first. Postgres rejects an ON CONFLICT DO UPDATE that
+    touches the same row twice within one statement, and a single alert can be
+    returned more than once when it spans a boundary.
+    """
+    from psycopg2.extras import execute_values
+
+    deduped = {d["id"]: d for d in documents if d.get("id")}
+    if not deduped:
+        return 0
+
+    rows = [
+        (
+            d["id"],
+            d["location"],
+            d["source_type"],
+            d["headline"],
+            d["narrative_text"],
+            d["issued_at"],
+            d["effective_at"],
+            d["payload"],
+        )
+        for d in deduped.values()
+    ]
+
+    with lakebase.get_connection() as conn:
+        with conn.cursor() as cur:
+            execute_values(
+                cur,
+                f"""
+                INSERT INTO {WEATHER_TABLE_NAME} (
+                    id, location, source_type, headline, narrative_text,
+                    issued_at, effective_at, payload, synced_at
+                )
+                VALUES %s
+                ON CONFLICT (id) DO UPDATE
+                    SET location = EXCLUDED.location,
+                        source_type = EXCLUDED.source_type,
+                        headline = EXCLUDED.headline,
+                        narrative_text = EXCLUDED.narrative_text,
+                        issued_at = EXCLUDED.issued_at,
+                        effective_at = EXCLUDED.effective_at,
+                        payload = EXCLUDED.payload,
+                        synced_at = EXCLUDED.synced_at
+                """,
+                rows,
+                template="(%s, %s, %s, %s, %s, %s, %s, %s, now())",
+            )
+            conn.commit()
+
+    return len(rows)
 
 
 def _upsert_news_batch(ticker: str, articles: list[dict]) -> int:
